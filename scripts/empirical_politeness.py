@@ -4,16 +4,16 @@ Generates tabs/table3_empirical_stage1.tex, tabs/table4_empirical_stage2.tex,
 tabs/macros_emp.tex, and figs/fig2_empirical.pdf from one computed source.
 """
 
+import hashlib
 import json
+import os
 import re
 import urllib.request
 import zipfile
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
-from plot_style import ACCENT, AMBER, MUTED, TEAL, WARN, apply_style
-from sentence_transformers import SentenceTransformer
+from estimation import coordinates, dml_partially_linear, ols_unadjusted, unit
 from sklearn.linear_model import RidgeCV
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +22,9 @@ TABS = ROOT / "tabs"
 FIGS = ROOT / "figs"
 TABS.mkdir(exist_ok=True)
 FIGS.mkdir(exist_ok=True)
-DATA_DIR = Path.home() / "AgentWork/scratch/finite-sample/steer/data"
+DATA_DIR = Path(os.environ.get("STEER_DATA", ROOT / "data"))
+MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 CORPUS_URLS = {
@@ -341,7 +343,8 @@ def ensure_corpus(name):
     utt_path = DATA_DIR / name / "utterances.jsonl"
     if not utt_path.exists():
         zip_path = DATA_DIR / f"{name}.zip"
-        urllib.request.urlretrieve(CORPUS_URLS[name], zip_path)
+        if not zip_path.exists():
+            urllib.request.urlretrieve(CORPUS_URLS[name], zip_path)
         with zipfile.ZipFile(zip_path) as zf:
             zf.extractall(DATA_DIR)
     texts, scores = [], []
@@ -358,12 +361,21 @@ def ensure_corpus(name):
 
 
 def get_embeddings(model, cache_name, texts):
-    cache = DATA_DIR / f"emb_{cache_name}.npy"
+    # A corpus name alone cannot detect reordered, edited or replaced requests.
+    content = json.dumps([MODEL, REVISION, texts]).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    cache = DATA_DIR / f"{cache_name}-{digest}.npy"
     if cache.exists():
-        return np.load(cache)
-    emb = model.encode(texts, batch_size=128, show_progress_bar=False)
-    np.save(cache, emb)
-    return emb
+        emb = np.load(cache, allow_pickle=False)
+    else:
+        emb = model.encode(texts, batch_size=128, show_progress_bar=False)
+    if emb.shape != (len(texts), 384) or not np.allclose(
+        np.linalg.norm(emb, axis=1), 1, atol=1e-6, rtol=0
+    ):
+        raise ValueError("Expected a unit-length MiniLM embedding for each text")
+    if not cache.exists():
+        np.save(cache, emb)
+    return emb.astype(float)
 
 
 def principal_angle_cos(u_a, u_b):
@@ -381,7 +393,7 @@ def stage1_diagnostics(delta_h, domains=None, seed=42):
     u_pca = evecs[:, idx[0]]
 
     mean_vec = delta_h.mean(axis=0)
-    u_mean = mean_vec / np.linalg.norm(mean_vec)
+    u_mean = unit(mean_vec)
     if np.dot(u_pca, u_mean) < 0:
         u_pca = -u_pca
 
@@ -426,108 +438,28 @@ def stage1_diagnostics(delta_h, domains=None, seed=42):
     }
 
 
-def dml_stage2(y, z, r_mat, n_folds=5, seed=42):
-    rng = np.random.RandomState(seed)
-    n = len(y)
-    if z.ndim == 1:
-        z = z[:, None]
-    k = z.shape[1]
-
-    r_c = r_mat - r_mat.mean(axis=0)
-    _, s_r, vt_r = np.linalg.svd(r_c, full_matrices=False)
-    keep = s_r > 1e-6
-    r_low = r_c @ vt_r[keep].T
-
-    perm = rng.permutation(n)
-    folds = np.array_split(perm, n_folds)
-    y_tilde = np.zeros(n)
-    z_tilde = np.zeros((n, k))
-    alphas = np.logspace(-2, 4, 13)
-
-    for f_idx in range(n_folds):
-        val_idx = folds[f_idx]
-        other = [folds[j] for j in range(n_folds) if j != f_idx]
-        tr_idx = np.concatenate(other)
-        ry = RidgeCV(alphas=alphas).fit(r_low[tr_idx], y[tr_idx])
-        y_tilde[val_idx] = y[val_idx] - ry.predict(r_low[val_idx])
-        for j in range(k):
-            rz = RidgeCV(alphas=alphas).fit(r_low[tr_idx], z[tr_idx, j])
-            z_tilde[val_idx, j] = z[val_idx, j] - rz.predict(r_low[val_idx])
-
-    theta = np.linalg.solve(z_tilde.T @ z_tilde, z_tilde.T @ y_tilde)
-    resid = y_tilde - z_tilde @ theta
-    j_inv = np.linalg.inv((z_tilde.T @ z_tilde) / n)
-    meat = ((z_tilde * resid[:, None]).T @ (z_tilde * resid[:, None])) / n
-    vcov = (j_inv @ meat @ j_inv) / n
-    se = np.sqrt(np.diag(vcov))
-    r2_z = []
-    for j in range(k):
-        r2_z.append(float(1.0 - np.var(z_tilde[:, j]) / np.var(z[:, j])))
-    return theta, se, r2_z
+def random_direction_basis(h, u):
+    """Restrict random comparisons to the observed span, excluding politeness."""
+    # Two MiniLM coordinates have essentially zero variation. A random direction
+    # extending outside the data span is recoverable from its own complement.
+    _, s, vt = np.linalg.svd(h - h.mean(0), full_matrices=False)
+    # The encoder outputs float32. Use the usual numerical rank at that precision.
+    basis = vt[s > s[0] * max(h.shape) * np.finfo(np.float32).eps].T
+    if basis.shape[1] < 2:
+        raise ValueError("No room for an orthogonal comparison")
+    return basis, unit(basis.T @ u)
 
 
-def ols_unadjusted(y, z):
-    z_c = z - z.mean()
-    y_c = y - y.mean()
-    beta = float(np.dot(z_c, y_c) / np.dot(z_c, z_c))
-    resid = y_c - beta * z_c
-    se = float(np.sqrt(np.sum((z_c * resid) ** 2) / (np.dot(z_c, z_c) ** 2)))
-    return beta, se
+def dml_stage2(y, z, r_mat, seed=42):
+    return dml_partially_linear(y, z, r_mat, alpha_ridge=None, seed=seed)
 
 
-def plot_empirical(rw, rs):
-    apply_style()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 3.1), sharey=True)
-
-    rows = [
-        ("Placebo: Plurality (DML)", "dml_plu", MUTED, True),
-        ("Placebo: Plurality (OLS)", "ols_plu", WARN, False),
-        ("Implicit-only (0 keywords, DML)", "dml_implicit", TEAL, True),
-        ("Cross-corpus probe (DML)", "dml_probe", AMBER, True),
-        ("Oblique multi-DML (Pol | Urg)", "dml_obl", ACCENT, True),
-        ("Minimal-pair DML (ours)", "dml_pol", ACCENT, True),
-        ("Unadjusted OLS (no R)", "ols_pol", WARN, False),
-    ]
-    y_pos = np.arange(len(rows))
-
-    for ax, res, title in [
-        (ax1, rw, "A. Wikipedia requests (N = 4,353)"),
-        (ax2, rs, "B. Stack Exchange requests (N = 6,603)"),
-    ]:
-        ax.axvline(0.0, color=MUTED, linestyle="--", linewidth=0.9)
-        ax.axhline(1.5, color="#DDDDDD", linestyle="-", linewidth=0.7)
-        for idx, (_, key, col, is_dml) in enumerate(rows):
-            if is_dml:
-                est = float(res[key][0][0])
-                se = float(res[key][1][0])
-            else:
-                est, se = res[key]
-            ax.plot(
-                [est - 1.96 * se, est + 1.96 * se],
-                [idx, idx],
-                color=col,
-                linewidth=2.0,
-            )
-            ax.plot(est, idx, "o", color=col, markersize=4.8)
-        ax.set_xlim(-0.08, 0.50)
-        ax.set_xlabel("Estimated effect (SD per 1 SD in Z)")
-        ax.set_title(title, loc="left")
-        ax.tick_params(axis="y", length=0)
-
-    ax1.set_yticks(y_pos)
-    ax1.set_yticklabels([r[0] for r in rows], fontsize=8.2)
-    fig.tight_layout(w_pad=1.5)
-    fig.savefig(FIGS / "fig2_empirical.pdf")
-    plt.close(fig)
-
-
-def run_empirical():
-    model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+def run_empirical(model):
 
     def encode_diffs(pairs):
         neg = model.encode([p[0] for p in pairs], show_progress_bar=False)
         pos = model.encode([p[1] for p in pairs], show_progress_bar=False)
-        return pos - neg
+        return pos.astype(float) - neg.astype(float)
 
     dh_pol = encode_diffs(POLITE_PAIRS)
     dh_urg = encode_diffs(URGENT_PAIRS)
@@ -589,9 +521,7 @@ def run_empirical():
     # Pooled confounder-leakage metrics (text length & domain)
     h_all = np.vstack([h_wiki, h_se])
     dom_all = np.concatenate([np.zeros(len(t_wiki)), np.ones(len(t_se))])
-    len_all = np.log1p(
-        np.array([len(t.split()) for t in t_wiki + t_se], dtype=float)
-    )
+    len_all = np.log1p(np.array([len(t.split()) for t in t_wiki + t_se], dtype=float))
     r_len_ours = abs(float(np.corrcoef(h_all @ u_pol, len_all)[0, 1]))
     r_len_pw = abs(float(np.corrcoef(h_all @ u_probe_wiki, len_all)[0, 1]))
     r_len_ps = abs(float(np.corrcoef(h_all @ u_probe_se, len_all)[0, 1]))
@@ -599,30 +529,26 @@ def run_empirical():
     hc_w = h_wiki - h_wiki.mean(axis=0)
     _, _, vt_w = np.linalg.svd(hc_w, full_matrices=False)
     u_pc_wiki = vt_w[0]
-    pc_pair_acc = 100.0 * float(np.mean((dh_pol @ u_pc_wiki) > 0))
+    # Principal components have arbitrary sign. This is an in-sample alignment.
+    pc_pair_acc = 100.0 * float(
+        max(np.mean((dh_pol @ u_pc_wiki) > 0), np.mean((dh_pol @ u_pc_wiki) < 0))
+    )
     pc_dom_r = abs(float(np.corrcoef(h_all @ u_pc_wiki, dom_all)[0, 1]))
 
     def eval_corpus(texts, h_mat, y_vec, u_probe_ood):
-        _, d = h_mat.shape
         out = {}
 
         zp_raw = h_mat @ u_pol
         zp = zp_raw / np.std(zp_raw)
         rp = h_mat - np.outer(zp_raw, u_pol)
+        out["unit_error"] = float(np.max(abs(zp_raw**2 + np.sum(rp**2, axis=1) - 1)))
         out["ols_pol"] = ols_unadjusted(y_vec, zp)
         out["dml_pol"] = dml_stage2(y_vec, zp, rp)
 
         u_m = np.column_stack([u_pol, u_urg])
-        u_dual = u_m @ np.linalg.inv(u_m.T @ u_m)
-        zo_raw = h_mat @ u_dual
-        ro = h_mat - zo_raw @ u_m.T
+        zo_raw, ro = coordinates(h_mat, u_m)
         zo = zo_raw / np.std(zo_raw, axis=0)
         out["dml_obl"] = dml_stage2(y_vec, zo, ro)
-
-        zn_raw = h_mat @ u_m
-        rn = h_mat - zn_raw @ u_m.T
-        zn = zn_raw / np.std(zn_raw, axis=0)
-        out["dml_nav"] = dml_stage2(y_vec, zn, rn)
 
         zpr_raw = h_mat @ u_probe_ood
         zpr = zpr_raw / np.std(zpr_raw)
@@ -655,10 +581,13 @@ def run_empirical():
         out["perm_rej"] = 100.0 * float(np.mean(p_rej))
 
         ols_rej, dml_rej = [], []
+        basis, polarity = random_direction_basis(h_mat, u_pol)
+        out["rank"] = basis.shape[1]
+        print("Random directions within rank", basis.shape[1], flush=True)
         for r_i in range(20):
-            v = rng_p.randn(d)
-            v = v - np.dot(v, u_pol) * u_pol
-            v = v / np.linalg.norm(v)
+            # Start in encoder coordinates so SVD signs cannot change a seeded draw.
+            draw = basis.T @ rng_p.randn(h_mat.shape[1])
+            v = basis @ unit(draw - np.dot(draw, polarity) * polarity)
             zr_raw = h_mat @ v
             zr = zr_raw / np.std(zr_raw)
             rr = h_mat - np.outer(zr_raw, v)
@@ -670,8 +599,13 @@ def run_empirical():
         out["rand_dml_rej"] = 100.0 * float(np.mean(dml_rej))
         return out
 
+    print("Estimating Wikipedia associations", flush=True)
     rw = eval_corpus(t_wiki, h_wiki, y_wiki, u_probe_se)
+    print("Estimating Stack Exchange associations", flush=True)
     rs = eval_corpus(t_se, h_se, y_se, u_probe_wiki)
+
+    print("Maximum error in unit-length identity", rw["unit_error"], rs["unit_error"])
+    from plot_style import EMPIRICAL_LABELS, plot_empirical
 
     def fmt(pair):
         b, se = pair
@@ -695,32 +629,28 @@ def run_empirical():
     mc5 = r"\multicolumn{5}{@{}l}"
     pan_a = mc5 + r"{\emph{Panel A: Target Concept (Politeness, 1 SD)}} \\"
     pan_b = mc5 + r"{\emph{Panel B: Comparisons Against Baselines}} \\"
-    pan_c = mc5 + r"{\emph{Panel C: Placebo Checks (Expected Null)}} \\"
+    pan_c = mc5 + r"{\emph{Panel C: Placebo Checks and Random Directions}} \\"
     t4_lines = [
         r"\begin{tabular}{@{}l r r r r@{}}",
         r"\toprule",
-        r" & \multicolumn{2}{c}{Wikipedia ($N=4{,}353$)} & "
-        r"\multicolumn{2}{c}{Stack Exchange ($N=6{,}603$)} \\",
+        rf" & \multicolumn{{2}}{{c}}{{Wikipedia ($N={len(t_wiki):,}$)}} & "
+        rf"\multicolumn{{2}}{{c}}{{Stack Exchange ($N={len(t_se):,}$)}} \\",
         r"\cmidrule(lr){2-3} \cmidrule(lr){4-5}",
         r"Specification / Placebo Check & $\hat{\theta}$ (SE) & "
         r"$R^2(Z{\mid}R)$ & $\hat{\theta}$ (SE) & $R^2(Z{\mid}R)$ \\",
         r"\midrule",
         pan_a,
-        ols_row("Unadjusted OLS (no $R_i$ control)", "ols_pol"),
-        dml_row(
-            "5-fold DML (minimal-pair $\\hat{u}_{\\mathrm{mean}}$)",
-            "dml_pol",
-        ),
-        dml_row("Oblique Multi-DML (Politeness $|$ Urgency)", "dml_obl"),
-        dml_row("Naive Multi-DML (broken $U_k^\\top h_i$)", "dml_nav"),
+        ols_row(EMPIRICAL_LABELS["ols_pol"], "ols_pol"),
+        dml_row(EMPIRICAL_LABELS["dml_pol"], "dml_pol"),
+        dml_row(EMPIRICAL_LABELS["dml_obl"], "dml_obl"),
         r"\midrule",
         pan_b,
-        dml_row("Cross-corpus supervised probe (DML)", "dml_probe"),
-        dml_row("Implicit-only subset (0 keywords; ours)", "dml_implicit"),
+        dml_row(EMPIRICAL_LABELS["dml_probe"], "dml_probe"),
+        dml_row(EMPIRICAL_LABELS["dml_implicit"], "dml_implicit"),
         r"\midrule",
         pan_c,
-        ols_row("Negative-control concept: Plurality (OLS)", "ols_plu"),
-        dml_row("Negative-control concept: Plurality (DML)", "dml_plu"),
+        ols_row(EMPIRICAL_LABELS["ols_plu"], "ols_plu"),
+        dml_row(EMPIRICAL_LABELS["dml_plu"], "dml_plu"),
         pct_row("Outcome permutations (20$\\times$, reject@5\\%)", "perm_rej"),
         pct_row(
             "Random $\\perp$ directions (20$\\times$, OLS reject@5\\%)",
@@ -738,6 +668,12 @@ def run_empirical():
 
     # Emit macros_emp.tex so prose never hand-types empirical numbers
     macros = [
+        rf"\newcommand{{\empWikiRank}}{{{rw['rank']}}}",
+        rf"\newcommand{{\empSeRank}}{{{rs['rank']}}}",
+        rf"\newcommand{{\empWikiPerm}}{{{rw['perm_rej']:.0f}}}",
+        rf"\newcommand{{\empSePerm}}{{{rs['perm_rej']:.0f}}}",
+        rf"\newcommand{{\empWikiOblR}}{{{rw['dml_obl'][2][0]:.2f}}}",
+        rf"\newcommand{{\empSeOblR}}{{{rs['dml_obl'][2][0]:.2f}}}",
         f"\\newcommand{{\\empNWiki}}{{{len(t_wiki):,}}}",
         f"\\newcommand{{\\empNSe}}{{{len(t_se):,}}}",
         f"\\newcommand{{\\empPolROne}}{{{s1_pol['r2_1']:.2f}}}",
@@ -761,8 +697,6 @@ def run_empirical():
         f"\\newcommand{{\\empSeRTwo}}{{{rs['dml_pol'][2][0]:.2f}}}",
         f"\\newcommand{{\\empWikiObl}}{{{float(rw['dml_obl'][0][0]):+.3f}}}",
         f"\\newcommand{{\\empSeObl}}{{{float(rs['dml_obl'][0][0]):+.3f}}}",
-        f"\\newcommand{{\\empWikiNav}}{{{float(rw['dml_nav'][0][0]):+.3f}}}",
-        f"\\newcommand{{\\empSeNav}}{{{float(rs['dml_nav'][0][0]):+.3f}}}",
         f"\\newcommand{{\\empWikiProbe}}{{{float(rw['dml_probe'][0][0]):+.3f}}}",
         f"\\newcommand{{\\empWikiProbeSe}}{{{float(rw['dml_probe'][1][0]):.3f}}}",
         f"\\newcommand{{\\empWikiProbeRTwo}}{{{rw['dml_probe'][2][0]:.2f}}}",
@@ -812,8 +746,10 @@ def run_empirical():
     ta1.extend([r"\bottomrule", r"\end{tabular}"])
     (TABS / "tableA1_pairs.tex").write_text("\n".join(ta1) + "\n")
 
-    plot_empirical(rw, rs)
+    plot_empirical(rw, rs, len(t_wiki), len(t_se))
 
 
 if __name__ == "__main__":
-    run_empirical()
+    from sentence_transformers import SentenceTransformer
+
+    run_empirical(SentenceTransformer(MODEL, revision=REVISION, device="cpu"))
