@@ -1,10 +1,12 @@
 PAPER = steer
+INPUTS = $(PAPER).tex references.bib working-paper.sty working-paper-apsr.bst \
+         $(wildcard ../tabs/*.tex) $(wildcard ../figs/*.pdf)
 
 .PHONY: all clean watch
 
 all: $(PAPER).pdf
 
-$(PAPER).pdf: $(PAPER).tex references.bib working-paper.sty working-paper-apsr.bst
+$(PAPER).pdf: $(INPUTS)
 	latexmk -pdf -interaction=nonstopmode -halt-on-error $(PAPER).tex
 
 watch:

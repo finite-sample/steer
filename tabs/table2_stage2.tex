@@ -1,11 +1,14 @@
-\begin{tabular}{@{}l rrrr@{}}
+\begin{tabular}{@{}l rrr rrr r@{}}
 \toprule
-Estimator / Projection Specification & Bias & RMSE & 95\% Cov. & $R^2(Z \mid R)$ \\
+& \multicolumn{3}{c}{Fixed concept} & \multicolumn{3}{c}{Learned direction} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Estimator & Bias & RMSE & Cov. (\%) & Bias & RMSE & Cov. (\%) & $R^2$ \\
 \midrule
-Unadjusted OLS (no residual control $R_i$) & +0.773 & 0.776 & 0.000 & 0.00 \\
-DML with uncentered PCA $\hat{u}_{\mathrm{PCA}}$ (noise-corrupted) & -1.458 & 1.763 & 0.000 & 0.13 \\
-DML with mean-shift $\hat{u}_{\mathrm{mean}}$ (single) & +0.004 & 0.047 & 0.932 & 0.43 \\
-Multi-concept DML, naive $U_k^\top h_i$ ($\cos\theta = 0.71$) & +1547.198 & 46245.698 & 1.000 & 1.00 \\
-Multi-concept DML, oblique $(U_k^\top U_k)^{-1}U_k^\top h_i$ & -0.002 & 0.037 & 0.938 & 0.16 \\
+Unadjusted OLS & +0.773 & 0.776 & 0.00 & +0.822 & 0.858 & 0.00 & -- \\
+DML with uncentered PCA & -1.458 & 1.763 & 0.00 & -0.004 & 0.052 & 93.50 & 0.13 \\
+DML with mean-shift & -0.044 & 0.204 & 32.50 & +0.004 & 0.047 & 93.25 & 0.43 \\
+\midrule
+\multicolumn{8}{l}{\emph{Two known directions}} \\
+Multi-concept DML, pseudoinverse & -0.002 & 0.037 & 93.75 & -- & -- & -- & 0.16 \\
 \bottomrule
 \end{tabular}

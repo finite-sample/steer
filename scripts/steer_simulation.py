@@ -4,11 +4,17 @@ Generates tabs/table1_stage1.tex, tabs/table2_stage2.tex,
 tabs/macros_sim.tex, and figs/fig1_simulation.pdf from one computed source.
 """
 
+import csv
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
-from plot_style import ACCENT, AMBER, MUTED, TEAL, WARN, apply_style
+from estimation import (
+    coordinates,
+    dml_partially_linear,
+    mean_intervals,
+    ols_unadjusted,
+    unit,
+)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "scripts" else HERE
@@ -19,7 +25,7 @@ FIGS.mkdir(exist_ok=True)
 
 
 def orthonormal_columns(d, k, rng):
-    mat = rng.randn(d, k)
+    mat = rng.standard_normal((d, k))
     q, _ = np.linalg.qr(mat)
     return q[:, :k]
 
@@ -40,7 +46,7 @@ def estimate_stage1(delta_h, rng):
     u_pca = evecs[:, idx[0]]
 
     mean_vec = delta_h.mean(axis=1)
-    u_mean = mean_vec / np.linalg.norm(mean_vec)
+    u_mean = unit(mean_vec)
     if np.dot(u_pca, u_mean) < 0:
         u_pca = -u_pca
 
@@ -66,139 +72,86 @@ def estimate_stage1(delta_h, rng):
     }
 
 
-def dml_partially_linear(y, z, r_mat, alpha_ridge=1.0, n_folds=5):
-    """K-fold cross-fitted DML with ridge regression for g(R) and m(R)."""
-    n = len(y)
-    if z.ndim == 1:
-        z = z[:, None]
-    r_centered = r_mat - r_mat.mean(axis=0)
-    _, s_r, vt_r = np.linalg.svd(r_centered, full_matrices=False)
-    keep = s_r > 1e-6
-    r_low = r_centered @ vt_r[keep].T
-    p_dim = r_low.shape[1]
-    z_tilde = np.zeros_like(z)
-    y_tilde = np.zeros_like(y)
-
-    folds = np.array_split(np.arange(n), n_folds)
-    for f_idx in range(n_folds):
-        val_idx = folds[f_idx]
-        other = [folds[j] for j in range(n_folds) if j != f_idx]
-        tr_idx = np.concatenate(other)
-        r_tr, r_val = r_low[tr_idx], r_low[val_idx]
-        y_tr = y[tr_idx]
-        z_tr = z[tr_idx]
-        r_mean = r_tr.mean(axis=0)
-        r_tr_c = r_tr - r_mean
-        r_val_c = r_val - r_mean
-        gram = r_tr_c.T @ r_tr_c + alpha_ridge * np.eye(p_dim)
-
-        w_y = np.linalg.solve(gram, r_tr_c.T @ (y_tr - y_tr.mean()))
-        y_hat = y_tr.mean() + r_val_c @ w_y
-        y_tilde[val_idx] = y[val_idx] - y_hat
-
-        w_z = np.linalg.solve(gram, r_tr_c.T @ (z_tr - z_tr.mean(axis=0)))
-        z_hat = z_tr.mean(axis=0) + r_val_c @ w_z
-        z_tilde[val_idx] = z[val_idx] - z_hat
-
-    theta_hat = np.linalg.solve(z_tilde.T @ z_tilde, z_tilde.T @ y_tilde)
-    resid = y_tilde - z_tilde @ theta_hat
-    j_inv = np.linalg.inv((z_tilde.T @ z_tilde) / n)
-    meat = ((z_tilde * resid[:, None]).T @ (z_tilde * resid[:, None])) / n
-    dof_scale = n / max(n - p_dim - z.shape[1], 1)
-    vcov = dof_scale * (j_inv @ meat @ j_inv) / n
-    se = np.sqrt(np.diag(vcov))
-    r2_z = 1.0 - np.var(z_tilde[:, 0]) / np.var(z[:, 0])
-    return theta_hat, se, float(r2_z)
-
-
-def plot_simulation(stage1_rows, stage2_rows):
-    apply_style()
-    fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(7.2, 2.9), gridspec_kw={"width_ratios": [1.05, 1.15]}
+def score(seed, method, m, estimate, se, fixed, learned, r2=None, pair_se=None):
+    """Hold the estimate and interval fixed while changing only the reference."""
+    row = dict(
+        seed=seed,
+        method=method,
+        pairs=m,
+        estimate=estimate,
+        se=se,
+        fixed=fixed,
+        learned=learned,
+        r2=r2,
+        pair_se=pair_se,
     )
+    if not np.all(np.isfinite([estimate, se, fixed, learned])) or se <= 0:
+        raise ValueError("A finite estimate and positive standard error are required")
+    for key in ("fixed", "learned"):
+        error = estimate - row[key]
+        row[key + "_error"] = error
+        row[key + "_covered"] = int(abs(error) <= 1.96 * se)
+    row["joint_se"] = None
+    row["joint_covered"] = None
+    if pair_se is not None:
+        if not np.isfinite(pair_se) or pair_se < 0:
+            raise ValueError("Invalid pair standard error")
+        row["joint_se"] = np.hypot(se, pair_se)
+        row["joint_covered"] = int(abs(row["fixed_error"]) <= 1.96 * row["joint_se"])
+    row.update(pivot_low=None, pivot_high=None, pivot_covered=None)
+    return row
 
-    # Panel A: Stage 1 gate acceptance vs rejection
-    regimes = ["clean", "high_var_noise", "curved_no_subspace"]
-    x_labels = [
-        "Clean shift\n(Pass: 100%)",
-        "Nuisance noise\n(Pass: 100%)",
-        "Dispersed\n(Reject: 0%)",
-    ]
-    x = np.arange(len(regimes))
-    width = 0.24
-    s_mean = [np.mean(stage1_rows[r]["split_mean"]) for r in regimes]
-    c_mean = [np.mean(stage1_rows[r]["cos_mean_true"]) for r in regimes]
-    c_pca = [np.mean(stage1_rows[r]["cos_pca_true"]) for r in regimes]
 
-    ax1.bar(x - width, s_mean, width, color=ACCENT, label="Split-half (mean)")
-    ax1.bar(
-        x,
-        c_mean,
-        width,
-        color=TEAL,
-        label=r"$\cos(\hat{u}_{\mathrm{mean}}, u_C^*)$",
-    )
-    ax1.bar(
-        x + width,
-        c_pca,
-        width,
-        color=AMBER,
-        label=r"$\cos(\hat{u}_{\mathrm{PCA}}, u_C^*)$",
-    )
-    ax1.axhline(0.70, color=WARN, linestyle="--", linewidth=1.0)
-    ax1.text(
-        2.35,
-        0.73,
-        "Gate (0.70)",
-        color=WARN,
-        fontsize=7.8,
-        ha="right",
-        va="bottom",
-    )
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(x_labels, fontsize=8)
-    ax1.set_ylim(0, 1.08)
-    ax1.set_ylabel("Cosine similarity")
-    ax1.set_title("A. Stage 1 diagnostic gate", loc="left")
-    ax1.legend(
-        frameon=False,
-        fontsize=7.5,
-        loc="upper center",
-        bbox_to_anchor=(0.48, -0.22),
-        ncol=3,
-        handlelength=1.0,
-        columnspacing=0.8,
-    )
+def fit_direction(h, y, u):
+    z, r = coordinates(h, u)
+    th, se, r2 = dml_partially_linear(y, z, r)
+    return th[0], se[0], r2[0]
 
-    # Panel B: Stage 2 estimation error dot-and-95%-sampling-interval plot
-    methods = [
-        ("dml_multi_oblique", "Oblique multi-DML", ACCENT),
-        ("dml_mean_dir", r"DML ($\hat{u}_{\mathrm{mean}}$)", TEAL),
-        ("dml_uncentered_pca", r"DML ($\hat{u}_{\mathrm{PCA}}$)", AMBER),
-        ("naive_ols", "Unadjusted OLS", WARN),
-    ]
-    y_pos = np.arange(len(methods))
-    ax2.axvline(0.0, color=MUTED, linestyle="--", linewidth=0.9)
-    for idx, (key, label, col) in enumerate(methods):
-        errs = np.array(stage2_rows[key]["bias"])
-        mean_e = float(np.mean(errs))
-        lo, hi = float(np.percentile(errs, 2.5)), float(
-            np.percentile(errs, 97.5)
+
+def fit_mean(seed, edits, h, y, beta, fixed):
+    u = unit(edits.mean(1))
+    th, se, r2 = fit_direction(h, y, u)
+    m = edits.shape[1]
+    pair_se, low, high = mean_intervals(
+        edits, h, y, th, se, np.random.default_rng([seed, m, 8301])
+    )
+    row = score(seed, "mean", m, th, se, fixed, u @ beta, r2, pair_se)
+    row.update(pivot_low=low, pivot_high=high, pivot_covered=int(low <= fixed <= high))
+    return row
+
+
+def sensitivity(n_sims, d, n, theta_true, start=10000, sizes=(20, 80, 320, 1280)):
+    """New draws, separate from the original experiment. Share outcomes across m."""
+    for seed in range(start, start + n_sims):
+        rng = np.random.default_rng(seed)
+        c, u, w = orthonormal_columns(d, 3, rng).T
+        x, v, e = rng.standard_normal((3, n))
+        h = (
+            np.outer(0.8 * x + 0.6 * v + e, c)
+            + np.outer(v, u)
+            + np.outer(x, w)
+            + 0.3 * rng.standard_normal((n, d))
         )
-        ax2.plot([lo, hi], [idx, idx], color=col, linewidth=2.0)
-        ax2.plot(mean_e, idx, "o", color=col, markersize=5.2)
-    ax2.set_yticks(y_pos)
-    ax2.set_yticklabels([m[1] for m in methods], fontsize=8.2)
-    ax2.set_xlabel(
-        r"Estimation error ($\hat{\theta}_1 - \theta_1^*$, target $= 0$)"
-    )
-    ax2.set_title("B. Stage 2 estimation error", loc="left")
-    ax2.set_xlim(-2.6, 1.15)
-    ax2.tick_params(axis="y", length=0)
+        beta = theta_true * c + u + 1.2 * w
+        y = h @ beta + rng.standard_normal(n)
+        m = max(sizes)
+        edits = (
+            np.outer(c, 1 + 0.15 * rng.standard_normal(m))
+            + np.outer(u, 1.8 * rng.standard_normal(m))
+            + 0.15 * rng.standard_normal((d, m))
+        )
+        for size in sizes:
+            yield fit_mean(seed, edits[:, :size], h, y, beta, theta_true)
 
-    fig.tight_layout(w_pad=2.0)
-    fig.savefig(FIGS / "fig1_simulation.pdf")
-    plt.close(fig)
+
+def write_csv(path, records):
+    rows = iter(records)
+    first = next(rows)
+    with path.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=list(first), lineterminator=chr(10))
+        writer.writeheader()
+        writer.writerow(first)
+        writer.writerows(rows)
 
 
 def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
@@ -213,19 +166,10 @@ def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
         }
         for reg in ("clean", "high_var_noise", "curved_no_subspace")
     }
-    stage2_rows = {
-        method: {"bias": [], "rmse": [], "cov": [], "r2_z": []}
-        for method in (
-            "naive_ols",
-            "dml_uncentered_pca",
-            "dml_mean_dir",
-            "dml_multi_incorrect",
-            "dml_multi_oblique",
-        )
-    }
-
+    rows = []
     for sim in range(n_sims):
-        rng = np.random.RandomState(sim + 100)
+        seed = sim + 100
+        rng = np.random.RandomState(seed)
         basis = orthonormal_columns(d, 5, rng)
         u_c1 = basis[:, 0]
         u_nuis = basis[:, 1]
@@ -238,12 +182,8 @@ def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
         s1_clean = estimate_stage1(dh_clean, rng)
         row_a = stage1_rows["clean"]
         row_a["r2"].append(s1_clean["r2_1"])
-        row_a["cos_pca_true"].append(
-            principal_angle_cos(s1_clean["u_pca"], u_c1)
-        )
-        row_a["cos_mean_true"].append(
-            principal_angle_cos(s1_clean["u_mean"], u_c1)
-        )
+        row_a["cos_pca_true"].append(principal_angle_cos(s1_clean["u_pca"], u_c1))
+        row_a["cos_mean_true"].append(principal_angle_cos(s1_clean["u_mean"], u_c1))
         row_a["split_pca"].append(s1_clean["split_cos_pca"])
         row_a["split_mean"].append(s1_clean["split_cos_mean"])
         row_a["pass_gate"].append(s1_clean["pass_gate"])
@@ -257,28 +197,20 @@ def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
         s1_noisy = estimate_stage1(dh_noisy, rng)
         row_b = stage1_rows["high_var_noise"]
         row_b["r2"].append(s1_noisy["r2_1"])
-        row_b["cos_pca_true"].append(
-            principal_angle_cos(s1_noisy["u_pca"], u_c1)
-        )
-        row_b["cos_mean_true"].append(
-            principal_angle_cos(s1_noisy["u_mean"], u_c1)
-        )
+        row_b["cos_pca_true"].append(principal_angle_cos(s1_noisy["u_pca"], u_c1))
+        row_b["cos_mean_true"].append(principal_angle_cos(s1_noisy["u_mean"], u_c1))
         row_b["split_pca"].append(s1_noisy["split_cos_pca"])
         row_b["split_mean"].append(s1_noisy["split_cos_mean"])
         row_b["pass_gate"].append(s1_noisy["pass_gate"])
 
-        # Regime C: Dispersed edit across 15 random directions (no subspace)
+        # The dispersed regime has no population mean direction.
         rand_dirs = orthonormal_columns(d, 15, rng)
         dh_curved = rand_dirs @ rng.randn(15, m) + 0.2 * rng.randn(d, m)
         s1_curved = estimate_stage1(dh_curved, rng)
         row_c = stage1_rows["curved_no_subspace"]
         row_c["r2"].append(s1_curved["r2_1"])
-        row_c["cos_pca_true"].append(
-            principal_angle_cos(s1_curved["u_pca"], u_c1)
-        )
-        row_c["cos_mean_true"].append(
-            principal_angle_cos(s1_curved["u_mean"], u_c1)
-        )
+        row_c["cos_pca_true"].append(principal_angle_cos(s1_curved["u_pca"], u_c1))
+        row_c["cos_mean_true"].append(principal_angle_cos(s1_curved["u_mean"], u_c1))
         row_c["split_pca"].append(s1_curved["split_cos_pca"])
         row_c["split_mean"].append(s1_curved["split_cos_mean"])
         row_c["pass_gate"].append(s1_curved["pass_gate"])
@@ -298,57 +230,18 @@ def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
         beta_h = theta_true * u_c1 + 1.2 * u_conf + 1.0 * u_nuis
         y_obs = h_obs @ beta_h + rng.randn(n)
 
-        # 1. Naive OLS without R
-        u_hat_mean = s1_noisy["u_mean"]
-        z_mean = h_obs @ u_hat_mean
-        theta_mean_target = float(np.dot(u_hat_mean, beta_h))
-        z_c = z_mean - z_mean.mean()
-        y_c = y_obs - y_obs.mean()
-        theta_naive = float(np.dot(z_c, y_c) / np.dot(z_c, z_c))
-        resid_naive = y_c - theta_naive * z_c
-        se_naive = float(
-            np.sqrt(np.sum((z_c * resid_naive) ** 2) / (np.dot(z_c, z_c) ** 2))
-        )
-        err_naive = theta_naive - theta_true
-        stage2_rows["naive_ols"]["bias"].append(err_naive)
-        stage2_rows["naive_ols"]["rmse"].append(err_naive**2)
-        stage2_rows["naive_ols"]["cov"].append(
-            abs(err_naive) <= 1.96 * se_naive
-        )
-        stage2_rows["naive_ols"]["r2_z"].append(0.0)
-
-        # 2. DML using uncentered PCA u_1 from Regime B
-        u_hat_pca = s1_noisy["u_pca"]
-        z_pca = h_obs @ u_hat_pca
-        r_pca = h_obs - np.outer(z_pca, u_hat_pca)
-        th_pca, se_pca, r2_pca = dml_partially_linear(
-            y_obs, z_pca, r_pca, alpha_ridge=1e-4
-        )
-        err_pca = float(th_pca[0]) - theta_true
-        stage2_rows["dml_uncentered_pca"]["bias"].append(err_pca)
-        stage2_rows["dml_uncentered_pca"]["rmse"].append(err_pca**2)
-        stage2_rows["dml_uncentered_pca"]["cov"].append(
-            abs(err_pca) <= 1.96 * float(se_pca[0])
-        )
-        stage2_rows["dml_uncentered_pca"]["r2_z"].append(r2_pca)
-
-        # 3. DML using mean direction u_mean from Regime B
-        r_mean = h_obs - np.outer(z_mean, u_hat_mean)
-        th_m, se_m, r2_m = dml_partially_linear(
-            y_obs, z_mean, r_mean, alpha_ridge=1e-4
-        )
-        err_m = float(th_m[0]) - theta_mean_target
-        stage2_rows["dml_mean_dir"]["bias"].append(err_m)
-        stage2_rows["dml_mean_dir"]["rmse"].append(err_m**2)
-        stage2_rows["dml_mean_dir"]["cov"].append(
-            abs(err_m) <= 1.96 * float(se_m[0])
-        )
-        stage2_rows["dml_mean_dir"]["r2_z"].append(r2_m)
+        u_mean = s1_noisy["u_mean"]
+        ols, se = ols_unadjusted(y_obs, h_obs @ u_mean)
+        rows.append(score(seed, "ols", m, ols, se, theta_true, u_mean @ beta_h))
+        u_pca = s1_noisy["u_pca"]
+        th, se, r2 = fit_direction(h_obs, y_obs, u_pca)
+        rows.append(score(seed, "pca", m, th, se, theta_true, u_pca @ beta_h, r2))
+        rows.append(fit_mean(seed, dh_noisy, h_obs, y_obs, beta_h, theta_true))
 
         # Multi-concept DGP (two non-orthogonal concepts, cos = 0.707)
         theta2_true = -1.0
         u_multi = np.column_stack([u_c1, u_c2])
-        u_dual = u_multi @ np.linalg.inv(u_multi.T @ u_multi)
+        u_dual = np.linalg.pinv(u_multi).T
         c1_term = theta_true * u_dual[:, 0]
         c2_term = theta2_true * u_dual[:, 1]
         beta_h_multi = c1_term + c2_term + 1.2 * u_conf
@@ -360,153 +253,39 @@ def run_simulations(n_sims=400, d=64, m=80, n=600, theta_true=1.5):
         )
         y_multi = h_multi @ beta_h_multi + rng.randn(n)
 
-        # 4. Naive orthogonal formula Z = U^T h, R = (I - U U^T) h
-        z_inc = h_multi @ u_multi
-        r_inc = h_multi - z_inc @ u_multi.T
-        th_inc, se_inc, r2_inc = dml_partially_linear(
-            y_multi, z_inc, r_inc, alpha_ridge=1e-4
+        th, se, r2 = fit_direction(h_multi, y_multi, u_multi)
+        # Both columns are supplied by the generator. No estimated direction.
+        rows.append(
+            score(seed, "multi", 0, th, se, theta_true, u_c1 @ beta_h_multi, r2)
         )
-        err_inc = float(th_inc[0]) - theta_true
-        stage2_rows["dml_multi_incorrect"]["bias"].append(err_inc)
-        stage2_rows["dml_multi_incorrect"]["rmse"].append(err_inc**2)
-        stage2_rows["dml_multi_incorrect"]["cov"].append(
-            abs(err_inc) <= 1.96 * float(se_inc[0])
-        )
-        stage2_rows["dml_multi_incorrect"]["r2_z"].append(r2_inc)
 
-        # 5. Oblique pseudoinverse projection Z = (U^T U)^(-1) U^T h
-        z_obl = h_multi @ u_dual
-        r_obl = h_multi - z_obl @ u_multi.T
-        th_obl, se_obl, r2_obl = dml_partially_linear(
-            y_multi, z_obl, r_obl, alpha_ridge=1e-4
-        )
-        err_obl = float(th_obl[0]) - theta_true
-        stage2_rows["dml_multi_oblique"]["bias"].append(err_obl)
-        stage2_rows["dml_multi_oblique"]["rmse"].append(err_obl**2)
-        stage2_rows["dml_multi_oblique"]["cov"].append(
-            abs(err_obl) <= 1.96 * float(se_obl[0])
-        )
-        stage2_rows["dml_multi_oblique"]["r2_z"].append(r2_obl)
+    return stage1_rows, rows
 
-    # Write Table 1
-    t1_hdr = (
-        r"Minimal-Pair Regime & $R_1^2$ & "
-        r"$\cos(\hat{u}_{\mathrm{PCA}}, u_C^*)$ & "
-        r"$\cos(\hat{u}_{\mathrm{mean}}, u_C^*)$ & "
-        r"Split (PCA) & Split (Mean) & Pass \\"
-    )
-    t1_lines = [
-        r"\begin{tabular}{@{}l rrrrrr@{}}",
-        r"\toprule",
-        t1_hdr,
-        r"\midrule",
-    ]
-    labels_s1 = {
-        "clean": "Clean low-rank shift",
-        "high_var_noise": "High-variance nuisance edit noise",
-        "curved_no_subspace": "Dispersed / no subspace (reject)",
-    }
-    for key, label in labels_s1.items():
-        d_row = stage1_rows[key]
-        pg = f"{100.0 * np.mean(d_row['pass_gate']):.0f}\\%"
-        t1_lines.append(
-            f"{label} & {np.mean(d_row['r2']):.2f} & "
-            f"{np.mean(d_row['cos_pca_true']):.2f} & "
-            f"{np.mean(d_row['cos_mean_true']):.2f} & "
-            f"{np.mean(d_row['split_pca']):.2f} & "
-            f"{np.mean(d_row['split_mean']):.2f} & {pg} \\\\"
-        )
-    t1_lines.extend([r"\bottomrule", r"\end{tabular}"])
-    (TABS / "table1_stage1.tex").write_text("\n".join(t1_lines) + "\n")
 
-    # Write Table 2
-    t2_hdr = (
-        r"Estimator / Projection Specification & "
-        r"Bias & RMSE & 95\% Cov. & $R^2(Z \mid R)$ \\"
-    )
-    t2_lines = [
-        r"\begin{tabular}{@{}l rrrr@{}}",
-        r"\toprule",
-        t2_hdr,
-        r"\midrule",
-    ]
-    s_pca = r"$\hat{u}_{\mathrm{PCA}}$"
-    s_mean = r"$\hat{u}_{\mathrm{mean}}$"
-    s_cos = r"($\cos\theta = 0.71$)"
-    labels_s2 = {
-        "naive_ols": "Unadjusted OLS (no residual control $R_i$)",
-        "dml_uncentered_pca": f"DML with uncentered PCA {s_pca} (noise-corrupted)",
-        "dml_mean_dir": f"DML with mean-shift {s_mean} (single)",
-        "dml_multi_incorrect": f"Multi-concept DML, naive $U_k^\\top h_i$ {s_cos}",
-        "dml_multi_oblique": (
-            "Multi-concept DML, oblique $(U_k^\\top U_k)^{-1}U_k^\\top h_i$"
+def main():
+    reps, d, n, truth = 400, 64, 600, 1.5
+    first, rows = run_simulations(reps, d, 80, n, truth)
+    write_csv(TABS / "simulation.csv", rows)
+    write_csv(
+        TABS / "diagnostics.csv",
+        (
+            dict(
+                seed=i + 100,
+                regime=regime,
+                dimension=d,
+                observations=n,
+                **{k: vals[i] for k, vals in measures.items()}
+            )
+            for regime, measures in first.items()
+            for i in range(len(measures["r2"]))
         ),
-    }
-    for key, label in labels_s2.items():
-        d_row = stage2_rows[key]
-        bias = float(np.mean(d_row["bias"]))
-        rmse = float(np.sqrt(np.mean(d_row["rmse"])))
-        cov = float(np.mean(d_row["cov"]))
-        r2z = float(np.mean(d_row["r2_z"]))
-        t2_lines.append(
-            f"{label} & {bias:+.3f} & {rmse:.3f} & {cov:.3f} & {r2z:.2f} \\\\"
-        )
-    t2_lines.extend([r"\bottomrule", r"\end{tabular}"])
-    (TABS / "table2_stage2.tex").write_text("\n".join(t2_lines) + "\n")
+    )
+    write_csv(TABS / "sensitivity.csv", sensitivity(reps, d, n, truth))
+    write_csv(TABS / "validation.csv", sensitivity(reps, d, n, truth, 20000, (80,)))
+    from exhibits import simulation_exhibits
 
-    # Write generated LaTeX macros so prose never hand-types simulation numbers
-    s1c = stage1_rows["clean"]
-    s1n = stage1_rows["high_var_noise"]
-    s1d = stage1_rows["curved_no_subspace"]
-
-    def s2_stats(k):
-        b = float(np.mean(stage2_rows[k]["bias"]))
-        r = float(np.sqrt(np.mean(stage2_rows[k]["rmse"])))
-        c = 100.0 * float(np.mean(stage2_rows[k]["cov"]))
-        z = float(np.mean(stage2_rows[k]["r2_z"]))
-        return b, r, c, z
-
-    b_ols, r_ols, c_ols, _ = s2_stats("naive_ols")
-    b_pca, _, _, _ = s2_stats("dml_uncentered_pca")
-    b_m, r_m, c_m, z_m = s2_stats("dml_mean_dir")
-    b_inc, r_inc, _, z_inc = s2_stats("dml_multi_incorrect")
-    b_obl, r_obl, c_obl, z_obl = s2_stats("dml_multi_oblique")
-
-    macros = [
-        f"\\newcommand{{\\simNReps}}{{{n_sims}}}",
-        f"\\newcommand{{\\simDim}}{{{d}}}",
-        f"\\newcommand{{\\simPairs}}{{{m}}}",
-        f"\\newcommand{{\\simObs}}{{{n}}}",
-        f"\\newcommand{{\\simTrueTheta}}{{{theta_true:.2f}}}",
-        f"\\newcommand{{\\simCleanCosMean}}{{{np.mean(s1c['cos_mean_true']):.2f}}}",
-        f"\\newcommand{{\\simCleanSplitMean}}{{{np.mean(s1c['split_mean']):.2f}}}",
-        f"\\newcommand{{\\simNoisyROne}}{{{np.mean(s1n['r2']):.2f}}}",
-        f"\\newcommand{{\\simNoisySplitPca}}{{{np.mean(s1n['split_pca']):.2f}}}",
-        f"\\newcommand{{\\simNoisyCosPca}}{{{np.mean(s1n['cos_pca_true']):.2f}}}",
-        f"\\newcommand{{\\simNoisyCosMean}}{{{np.mean(s1n['cos_mean_true']):.2f}}}",
-        f"\\newcommand{{\\simNoisySplitMean}}{{{np.mean(s1n['split_mean']):.2f}}}",
-        f"\\newcommand{{\\simDispROne}}{{{np.mean(s1d['r2']):.2f}}}",
-        f"\\newcommand{{\\simDispSplitMean}}{{{np.mean(s1d['split_mean']):.2f}}}",
-        f"\\newcommand{{\\simDispSplitPca}}{{{np.mean(s1d['split_pca']):.2f}}}",
-        f"\\newcommand{{\\simOlsBias}}{{{b_ols:+.3f}}}",
-        f"\\newcommand{{\\simOlsRmse}}{{{r_ols:.3f}}}",
-        f"\\newcommand{{\\simPcaBias}}{{{b_pca:+.3f}}}",
-        f"\\newcommand{{\\simMeanBias}}{{{b_m:+.3f}}}",
-        f"\\newcommand{{\\simMeanRmse}}{{{r_m:.3f}}}",
-        f"\\newcommand{{\\simMeanCov}}{{{c_m:.1f}}}",
-        f"\\newcommand{{\\simMeanRTwo}}{{{z_m:.2f}}}",
-        f"\\newcommand{{\\simNaiveBias}}{{{b_inc:+.1f}}}",
-        f"\\newcommand{{\\simNaiveRmse}}{{{r_inc:.1f}}}",
-        f"\\newcommand{{\\simNaiveRTwo}}{{{z_inc:.2f}}}",
-        f"\\newcommand{{\\simOblBias}}{{{b_obl:+.3f}}}",
-        f"\\newcommand{{\\simOblRmse}}{{{r_obl:.3f}}}",
-        f"\\newcommand{{\\simOblCov}}{{{c_obl:.1f}}}",
-        f"\\newcommand{{\\simOblRTwo}}{{{z_obl:.2f}}}",
-    ]
-    (TABS / "macros_sim.tex").write_text("\n".join(macros) + "\n")
-
-    plot_simulation(stage1_rows, stage2_rows)
+    simulation_exhibits()
 
 
 if __name__ == "__main__":
-    run_simulations()
+    main()
